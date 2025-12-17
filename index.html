@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <title>Black Hole Simulation</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background: #ff00;
+        }
+
+        canvas {
+            display: block;
+        }
+    </style>
+
+    <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+
+<body>
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        function init() {
+            const scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x000000);
+
+            const camera = new THREE.PerspectiveCamera(
+                60, // Field of view (degrees)
+                window.innerWidth / window.innerHeight,
+                0.1, // Near clipping plane
+                1000 // Far clipping plane
+            );
+            camera.position.set(0, 0, 15);
+
+            const renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+            const renderTarget = new THREE.WebGLRenderTarget(
+                window.innerWidth,
+                window.innerHeight
+            );
+
+            renderer.setRenderTarget(renderTarget);
+            renderer.render(scene, camera);
+            renderer.setRenderTarget(null);
+
+            document.body.appendChild(renderer.domElement);
+
+            const controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.update();
+
+            const postScene = new THREE.Scene();
+            const postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+            const quad = new THREE.PlaneGeometry(2, 2);
+
+            const lensMaterial = new THREE.ShaderMaterial({
+                uniforms: {
+                    tScene: { value: renderTarget.texture },
+                    uBHPosition: { value: new THREE.Vector2() },
+                    uStrength: { value: 0.03 },
+                    uAspect: { value: window.innerWidth / window.innerHeight }
+                },
+                vertexShader: `
+                    varying vec2 vUv;
+                    void main() {
+                    vUv = uv;
+                    gl_Position = vec4(position, 1.0);
+                    }
+                `,
+                fragmentShader: `
+            //         // Simple variant
+            //         uniform sampler2D tScene;
+            //         uniform vec2 uBHPosition;
+            //         uniform float uStrength;
+            //         uniform float uAspect;
+            //         varying vec2 vUv;
+
+            //         void main() {
+            //             // Compute metric-corrected direction
+            //             vec2 dir = vUv - uBHPosition;
+
+            //             // metric-corrected direction
+            //             vec2 metricDir = dir;
+            //             metricDir.x *= uAspect;
+
+            //             float r = length(metricDir);
+
+            //             // event horizon
+            //             float horizon = 0.08;
+            //             if (r < horizon) {
+            //                 gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+            //                 return;
+            //             }
+
+            //             // bending strength
+            //             float photonSphere = 0.12;
+            //             float bend = (r < photonSphere)
+            //                 ? uStrength * 2.5 / r
+            //                 : uStrength / r;
+
+            //             // direction in metric space
+            //             vec2 bendDir = normalize(metricDir);
+
+            //             // convert back to UV space
+            //             bendDir.x /= uAspect;
+
+            //             // apply lensing
+            //             vec2 bentUv = vUv - bendDir * bend;
+            //             bentUv = clamp(bentUv, vec2(0.001), vec2(0.999));
+
+            //             gl_FragColor = texture2D(tScene, bentUv);
+
+            // }
+
+                uniform sampler2D tScene;
+                uniform vec2 uBHPosition;   // black hole center in UV (0–1)
+                uniform float uStrength;    // lensing strength
+                uniform float uAspect;      // screen aspect ratio
+
+                varying vec2 vUv;
+
+                void main() {
+
+                    // --------------------------------------------------
+                    // 1. Screen UV → camera ray (view space)
+                    // --------------------------------------------------
+                    vec2 ndc = vUv * 2.0 - 1.0;
+                    ndc.x *= uAspect;
+
+                    // camera looks down -Z
+                    vec3 rayDir = normalize(vec3(ndc, -1.0));
+
+                    // --------------------------------------------------
+                    // 2. Black hole direction (ray-space)
+                    // --------------------------------------------------
+                    vec2 bhNdc = uBHPosition * 2.0 - 1.0;
+                    bhNdc.x *= uAspect;
+
+                    vec3 bhDir = normalize(vec3(bhNdc, -1.0));
+
+                    // --------------------------------------------------
+                    // 3. Angular separation between ray and BH
+                    // --------------------------------------------------
+                    float cosAlpha = dot(rayDir, bhDir);
+                    float alpha = acos(clamp(cosAlpha, -1.0, 1.0));
+
+                    // --------------------------------------------------
+                    // 4. Deflection angle (Schwarzschild-like)
+                    // --------------------------------------------------
+                    float deflection = uStrength / max(alpha, 0.03);
+
+                    // --------------------------------------------------
+                    // 5. Rotate ray toward BH direction
+                    // --------------------------------------------------
+                    vec3 bendAxis = normalize(cross(rayDir, bhDir));
+
+                    // Rodrigues rotation formula
+                    rayDir =
+                        rayDir * cos(deflection) +
+                        cross(bendAxis, rayDir) * sin(deflection) +
+                        bendAxis * dot(bendAxis, rayDir) * (1.0 - cos(deflection));
+
+                    // --------------------------------------------------
+                    // 6. Project bent ray back to screen UV
+                    // --------------------------------------------------
+                    vec2 bentUv = rayDir.xy / (-rayDir.z);
+                    bentUv.x /= uAspect;
+                    bentUv = bentUv * 0.5 + 0.5;
+
+                    // --------------------------------------------------
+                    // 7. Event horizon cutoff (angular)
+                    // --------------------------------------------------
+                    if (alpha < 0.08) {
+                        gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                        return;
+                    }
+
+                    // --------------------------------------------------
+                    // 8. Sample scene
+                    // --------------------------------------------------
+                    gl_FragColor = texture2D(tScene, clamp(bentUv, 0.001, 0.999));
+                }
+
+                    
+
+                `
+            });
+
+            const quadMesh = new THREE.Mesh(quad, lensMaterial);
+            postScene.add(quadMesh);
+
+            window.addEventListener('resize', () => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+                renderTarget.setSize(window.innerWidth, window.innerHeight);
+                lensMaterial.uniforms.uAspect.value = w / h;
+            });
+
+            renderer.render(postScene, postCamera);
+
+            return { renderer, controls, scene, camera, postScene, postCamera, renderTarget, lensMaterial };
+        }
+
+        const { renderer, controls, scene, camera, postScene, postCamera, renderTarget, lensMaterial } = init();
+
+        function marker(scene) {
+            const centerGeometry = new THREE.SphereGeometry(0.3, 32, 32);
+            const centerMaterial = new THREE.MeshBasicMaterial({ color: 0xff0000 });
+            const centerMarker = new THREE.Mesh(centerGeometry, centerMaterial);
+
+            scene.add(centerMarker);
+        }
+
+        function randomPointOnSphere(radius) {
+            const u = Math.random();
+            const v = Math.random();
+
+            const theta = 2 * Math.PI * u;
+            const phi = Math.acos(2 * v - 1);
+
+            return new THREE.Vector3(
+                radius * Math.sin(phi) * Math.cos(theta),
+                radius * Math.sin(phi) * Math.sin(theta),
+                radius * Math.cos(phi)
+            );
+        }
+
+        function createStarSphere(scene, numStars) {
+            const starCount = numStars;
+            const starGeometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(starCount * 3);
+
+            for (let i = 0; i < starCount; i++) {
+                const p = randomPointOnSphere(100);
+                positions[i * 3 + 0] = p.x;
+                positions[i * 3 + 1] = p.y;
+                positions[i * 3 + 2] = p.z;
+            }
+
+            starGeometry.setAttribute(
+                'position',
+                new THREE.BufferAttribute(positions, 3)
+            );
+
+            const starMaterial = new THREE.PointsMaterial({
+                color: 0xffffff,
+                size: 0.2,
+                sizeAttenuation: true
+            });
+
+            const stars = new THREE.Points(starGeometry, starMaterial);
+            scene.add(stars);
+
+            return stars
+        }
+
+        function eventHorizon(scene) {
+            /*
+                https://en.wikipedia.org/wiki/Schwarzschild_radius
+                Rs = 2GM / c²
+                Where:
+                G — gravitational constant
+                M — mass of black hole
+                c — speed of light 
+            */
+            const EVENT_HORIZON_RADIUS = 1.0;
+
+            const horizonGeometry = new THREE.SphereGeometry(
+                EVENT_HORIZON_RADIUS,
+                64,
+                64
+            );
+
+            const horizonMaterial = new THREE.MeshBasicMaterial({
+                color: 0x000000
+            });
+
+            const eventHorizon = new THREE.Mesh(
+                horizonGeometry,
+                horizonMaterial
+            );
+
+            // block stars
+            horizonMaterial.depthWrite = true;
+            horizonMaterial.depthTest = true;
+
+            scene.add(eventHorizon);
+        }
+
+        function accretion_disk(scene) {
+            const DISK_INNER_RADIUS = 1.2;
+            const DISK_OUTER_RADIUS = 5.0;
+
+            const diskGeometry = new THREE.RingGeometry(
+                DISK_INNER_RADIUS,
+                DISK_OUTER_RADIUS,
+                256
+            );
+
+            diskGeometry.rotateX(-Math.PI / 2);
+
+            const diskMaterial = new THREE.ShaderMaterial({
+                transparent: true,
+                side: THREE.DoubleSide,
+                uniforms: {
+                    uTime: { value: 0 },
+                    uColor: { value: new THREE.Color(0xffaa33) }
+                },
+                vertexShader: `
+                varying vec3 vPosition;
+                varying vec3 vNormal;
+
+                void main() {
+                vPosition = position;
+                vNormal = normal;
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                }
+            `,
+                fragmentShader: `
+                uniform vec3 uColor;
+                varying vec3 vPosition;
+                varying vec3 vNormal;
+
+                void main() {
+                // Tangent velocity (disk rotates around Y axis)
+                vec3 velocity = normalize(vec3(-vPosition.z, 0.0, vPosition.x));
+
+                // Camera view direction
+                vec3 viewDir = normalize(cameraPosition - vPosition);
+
+                float doppler = dot(velocity, viewDir);
+
+                float brightness = 0.6 + 0.8 * doppler;
+                brightness = clamp(brightness, 0.1, 2.0);
+
+                vec3 color = uColor * brightness;
+
+                gl_FragColor = vec4(color, 1.0);
+                }
+            `
+            });
+
+
+            const accretionDisk = new THREE.Mesh(diskGeometry, diskMaterial);
+            // accretionDisk.rotation.z += 0.3;
+            scene.add(accretionDisk);
+
+            return { accretionDisk, diskMaterial };
+        }
+
+        // marker(scene)
+        const stars = createStarSphere(scene, 5000);
+        eventHorizon(scene);
+        const { accretionDisk, diskMaterial } = accretion_disk(scene);
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            controls.update();
+
+            // 1. render main scene INTO texture
+            renderer.setRenderTarget(renderTarget);
+            renderer.clear();
+            renderer.render(scene, camera);
+
+            // visual motion
+            stars.position.copy(camera.position);
+            // accretionDisk.rotation.y += 0.002;
+            diskMaterial.uniforms.uTime.value += 0.01;
+
+            const bhScreen = new THREE.Vector3(0, 0, 0).project(camera);
+
+            lensMaterial.uniforms.uBHPosition.value.set(
+                bhScreen.x * 0.5 + 0.5,
+                bhScreen.y * 0.5 + 0.5
+            );
+
+            // 2. render post scene TO SCREEN
+            renderer.setRenderTarget(null);
+            renderer.clear();
+            renderer.render(postScene, postCamera);
+
+        }
+
+        animate();
+    </script>
+</body>
+
+</html>
