@@ -41,16 +41,29 @@
                 0.1, // Near clipping plane
                 1000 // Far clipping plane
             );
-            camera.position.set(0, 0, 15);
+            camera.position.set(0, 2, 15);
 
             const renderer = new THREE.WebGLRenderer({ antialias: true });
+            const pixelRatio = Math.min(window.devicePixelRatio, 2);
+
             renderer.setSize(window.innerWidth, window.innerHeight);
-            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            renderer.setPixelRatio(pixelRatio);
 
             const renderTarget = new THREE.WebGLRenderTarget(
-                window.innerWidth,
-                window.innerHeight
+                window.innerWidth * pixelRatio,
+                window.innerHeight * pixelRatio,
+                {
+                    minFilter: THREE.LinearFilter,
+                    magFilter: THREE.LinearFilter,
+                    format: THREE.RGBAFormat,
+                    type: THREE.UnsignedByteType,
+                    depthBuffer: true,
+                    stencilBuffer: false
+                }
             );
+
+            // IMPORTANT
+            renderTarget.texture.generateMipmaps = false;
 
             renderer.setRenderTarget(renderTarget);
             renderer.render(scene, camera);
@@ -82,132 +95,96 @@
                     }
                 `,
                 fragmentShader: `
-            //         // Simple variant
-            //         uniform sampler2D tScene;
-            //         uniform vec2 uBHPosition;
-            //         uniform float uStrength;
-            //         uniform float uAspect;
-            //         varying vec2 vUv;
+                    uniform sampler2D tScene;
+                    uniform vec2 uBHPosition;   // black hole center in UV (0–1)
+                    uniform float uStrength;    // lensing strength
+                    uniform float uAspect;      // screen aspect ratio
 
-            //         void main() {
-            //             // Compute metric-corrected direction
-            //             vec2 dir = vUv - uBHPosition;
+                    varying vec2 vUv;
 
-            //             // metric-corrected direction
-            //             vec2 metricDir = dir;
-            //             metricDir.x *= uAspect;
+                    void main() {
 
-            //             float r = length(metricDir);
+                        // --------------------------------------------------
+                        // 1. Screen UV → camera ray (view space)
+                        // --------------------------------------------------
+                        vec2 ndc = vUv * 2.0 - 1.0;
+                        ndc.x *= uAspect;
 
-            //             // event horizon
-            //             float horizon = 0.08;
-            //             if (r < horizon) {
-            //                 gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-            //                 return;
-            //             }
+                        // camera looks down -Z
+                        vec3 rayDir = normalize(vec3(ndc, -1.0));
 
-            //             // bending strength
-            //             float photonSphere = 0.12;
-            //             float bend = (r < photonSphere)
-            //                 ? uStrength * 2.5 / r
-            //                 : uStrength / r;
+                        // --------------------------------------------------
+                        // 2. Black hole direction (ray-space)
+                        // --------------------------------------------------
+                        vec2 bhNdc = uBHPosition * 2.0 - 1.0;
+                        bhNdc.x *= uAspect;
 
-            //             // direction in metric space
-            //             vec2 bendDir = normalize(metricDir);
+                        vec3 bhDir = normalize(vec3(bhNdc, -1.0));
 
-            //             // convert back to UV space
-            //             bendDir.x /= uAspect;
+                        // --------------------------------------------------
+                        // 3. Angular separation between ray and BH
+                        // --------------------------------------------------
+                        float cosAlpha = dot(rayDir, bhDir);
+                        float alpha = acos(clamp(cosAlpha, -1.0, 1.0));
 
-            //             // apply lensing
-            //             vec2 bentUv = vUv - bendDir * bend;
-            //             bentUv = clamp(bentUv, vec2(0.001), vec2(0.999));
+                        // --------------------------------------------------
+                        // 4. Deflection angle (Schwarzschild-like)
+                        // --------------------------------------------------
+                        float deflection = uStrength / max(alpha, 0.03);
 
-            //             gl_FragColor = texture2D(tScene, bentUv);
+                        // --------------------------------------------------
+                        // 5. Rotate ray toward BH direction
+                        // --------------------------------------------------
+                        vec3 bendAxis = normalize(cross(rayDir, bhDir));
 
-            // }
+                        // Rodrigues rotation formula
+                        rayDir =
+                            rayDir * cos(deflection) +
+                            cross(bendAxis, rayDir) * sin(deflection) +
+                            bendAxis * dot(bendAxis, rayDir) * (1.0 - cos(deflection));
 
-                uniform sampler2D tScene;
-                uniform vec2 uBHPosition;   // black hole center in UV (0–1)
-                uniform float uStrength;    // lensing strength
-                uniform float uAspect;      // screen aspect ratio
+                        // --------------------------------------------------
+                        // 6. Project bent ray back to screen UV
+                        // --------------------------------------------------
+                        vec2 bentUv = rayDir.xy / (-rayDir.z);
+                        bentUv.x /= uAspect;
+                        bentUv = bentUv * 0.5 + 0.5;
 
-                varying vec2 vUv;
+                        // --------------------------------------------------
+                        // 7. Event horizon cutoff (angular)
+                        // --------------------------------------------------
+                        if (alpha < 0.08) {
+                            gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                            return;
+                        }
 
-                void main() {
-
-                    // --------------------------------------------------
-                    // 1. Screen UV → camera ray (view space)
-                    // --------------------------------------------------
-                    vec2 ndc = vUv * 2.0 - 1.0;
-                    ndc.x *= uAspect;
-
-                    // camera looks down -Z
-                    vec3 rayDir = normalize(vec3(ndc, -1.0));
-
-                    // --------------------------------------------------
-                    // 2. Black hole direction (ray-space)
-                    // --------------------------------------------------
-                    vec2 bhNdc = uBHPosition * 2.0 - 1.0;
-                    bhNdc.x *= uAspect;
-
-                    vec3 bhDir = normalize(vec3(bhNdc, -1.0));
-
-                    // --------------------------------------------------
-                    // 3. Angular separation between ray and BH
-                    // --------------------------------------------------
-                    float cosAlpha = dot(rayDir, bhDir);
-                    float alpha = acos(clamp(cosAlpha, -1.0, 1.0));
-
-                    // --------------------------------------------------
-                    // 4. Deflection angle (Schwarzschild-like)
-                    // --------------------------------------------------
-                    float deflection = uStrength / max(alpha, 0.03);
-
-                    // --------------------------------------------------
-                    // 5. Rotate ray toward BH direction
-                    // --------------------------------------------------
-                    vec3 bendAxis = normalize(cross(rayDir, bhDir));
-
-                    // Rodrigues rotation formula
-                    rayDir =
-                        rayDir * cos(deflection) +
-                        cross(bendAxis, rayDir) * sin(deflection) +
-                        bendAxis * dot(bendAxis, rayDir) * (1.0 - cos(deflection));
-
-                    // --------------------------------------------------
-                    // 6. Project bent ray back to screen UV
-                    // --------------------------------------------------
-                    vec2 bentUv = rayDir.xy / (-rayDir.z);
-                    bentUv.x /= uAspect;
-                    bentUv = bentUv * 0.5 + 0.5;
-
-                    // --------------------------------------------------
-                    // 7. Event horizon cutoff (angular)
-                    // --------------------------------------------------
-                    if (alpha < 0.08) {
-                        gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-                        return;
+                        // --------------------------------------------------
+                        // 8. Sample scene
+                        // --------------------------------------------------
+                        gl_FragColor = texture2D(tScene, clamp(bentUv, 0.001, 0.999));
                     }
 
-                    // --------------------------------------------------
-                    // 8. Sample scene
-                    // --------------------------------------------------
-                    gl_FragColor = texture2D(tScene, clamp(bentUv, 0.001, 0.999));
-                }
+                        
 
-                    
-
-                `
+                    `
             });
 
             const quadMesh = new THREE.Mesh(quad, lensMaterial);
             postScene.add(quadMesh);
 
             window.addEventListener('resize', () => {
-                camera.aspect = window.innerWidth / window.innerHeight;
+                const pixelRatio = Math.min(window.devicePixelRatio, 2);
+                const w = window.innerWidth;
+                const h = window.innerHeight;
+
+                camera.aspect = 2 / h;
                 camera.updateProjectionMatrix();
-                renderer.setSize(window.innerWidth, window.innerHeight);
-                renderTarget.setSize(window.innerWidth, window.innerHeight);
+                renderer.setPixelRatio(pixelRatio);
+                renderer.setSize(w, h);
+                renderTarget.setSize(
+                    w * pixelRatio,
+                    h * pixelRatio
+                );
                 lensMaterial.uniforms.uAspect.value = w / h;
             });
 
@@ -309,7 +286,8 @@
             const diskGeometry = new THREE.RingGeometry(
                 DISK_INNER_RADIUS,
                 DISK_OUTER_RADIUS,
-                256
+                2048,   // radial segments
+                128      // theta segments
             );
 
             diskGeometry.rotateX(-Math.PI / 2);
@@ -318,42 +296,120 @@
                 transparent: true,
                 side: THREE.DoubleSide,
                 uniforms: {
-                    uTime: { value: 0 },
-                    uColor: { value: new THREE.Color(0xffaa33) }
+                    uTime: { value: 10.0 },
+                    uInnerRadius: { value: 1.2 },
+                    uOuterRadius: { value: 5.0 },
+                    uColorHot: { value: new THREE.Color(1.0, 0.9, 0.6) },
+                    uColorCold: { value: new THREE.Color(1.0, 0.4, 0.1) }
+                },
+                extensions: {
+                    derivatives: true
                 },
                 vertexShader: `
-                varying vec3 vPosition;
-                varying vec3 vNormal;
+                    varying vec3 vWorldPos;
+                    varying vec3 vViewPos;
 
-                void main() {
-                vPosition = position;
-                vNormal = normal;
-                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-                }
-            `,
+                    void main() {
+                    vec4 worldPos = modelMatrix * vec4(position, 1.0);
+                    vec4 viewPos  = viewMatrix * worldPos;
+
+                    vWorldPos = worldPos.xyz;
+                    vViewPos  = viewPos.xyz;
+
+                    gl_Position = projectionMatrix * viewPos;
+                    }
+                `,
                 fragmentShader: `
-                uniform vec3 uColor;
-                varying vec3 vPosition;
-                varying vec3 vNormal;
+                    precision highp float;
 
-                void main() {
-                // Tangent velocity (disk rotates around Y axis)
-                vec3 velocity = normalize(vec3(-vPosition.z, 0.0, vPosition.x));
+                    uniform float uTime;
+                    uniform float uInnerRadius;
+                    uniform float uOuterRadius;
+                    uniform vec3 uColorHot;
+                    uniform vec3 uColorCold;
 
-                // Camera view direction
-                vec3 viewDir = normalize(cameraPosition - vPosition);
+                    varying vec3 vWorldPos;
+                    varying vec3 vViewPos;
 
-                float doppler = dot(velocity, viewDir);
+                    /* ---------- Hash ---------- */
+                    float hash(vec2 p) {
+                    return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453);
+                    }
 
-                float brightness = 0.6 + 0.8 * doppler;
-                brightness = clamp(brightness, 0.1, 2.0);
+                    /* ---------- Smooth noise ---------- */
+                    float noise(vec2 p) {
+                    vec2 i = floor(p);
+                    vec2 f = fract(p);
+                    vec2 u = f*f*(3.0-2.0*f);
 
-                vec3 color = uColor * brightness;
+                    return mix(
+                        mix(hash(i), hash(i+vec2(1,0)), u.x),
+                        mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), u.x),
+                        u.y
+                    );
+                    }
 
-                gl_FragColor = vec4(color, 1.0);
-                }
-            `
+                    /* ---------- FBM ---------- */
+                    float fbm(vec2 p) {
+                    float v = 0.0;
+                    float a = 0.5;
+                    for(int i=0;i<5;i++){
+                        v += a * noise(p);
+                        p *= 2.0;
+                        a *= 0.5;
+                    }
+                    return v;
+                    }
+
+                    void main() {
+
+                    /* ---------- WORLD SPACE: radius ---------- */
+                    vec2 pw = vWorldPos.xz;
+                    float r = length(pw);
+
+                    if (r < uInnerRadius || r > uOuterRadius) discard;
+
+                    float nr = (r - uInnerRadius) / (uOuterRadius - uInnerRadius);
+
+                    /* ---------- VIEW SPACE: angular flow ---------- */
+                    vec2 pv = vViewPos.xz;
+                    float angle = atan(pv.y, pv.x);
+
+                    float angularSpeed = mix(2.5, 0.5, nr);
+                    angle += uTime * angularSpeed;
+
+                    vec2 ang = vec2(cos(angle), sin(angle));
+
+                    float angularFreq = mix(1.2, 3.0, nr);
+                    vec2 flowUV = ang * angularFreq + vec2(0.0, nr * 6.0);
+
+                    /* ---------- Plasma ---------- */
+                    float density =
+                        fbm(flowUV + vec2(uTime * 0.15, uTime * 0.2)) *
+                        fbm(flowUV * 1.7 - vec2(uTime * 0.1, 0.0));
+
+                    density = pow(density, 1.2);
+
+                    float radialGlow = pow(1.0 - nr, 2.5);
+
+                    float emission = density * radialGlow * 25.0;
+                    emission = 1.0 - exp(-emission);
+
+                    /* ---------- Doppler (WORLD space, correct) ---------- */
+                    vec3 vel = normalize(vec3(-pw.y, 0.0, pw.x));
+                    vec3 viewDir = normalize(cameraPosition - vWorldPos);
+                    float doppler = dot(vel, viewDir);
+
+                    emission *= 0.8 + 0.6 * doppler;
+
+                    vec3 color = mix(uColorCold, uColorHot, radialGlow);
+
+                    gl_FragColor = vec4(color * emission, emission);
+                    
+                    }
+                `
             });
+
 
 
             const accretionDisk = new THREE.Mesh(diskGeometry, diskMaterial);
@@ -380,8 +436,7 @@
 
             // visual motion
             stars.position.copy(camera.position);
-            // accretionDisk.rotation.y += 0.002;
-            diskMaterial.uniforms.uTime.value += 0.01;
+            diskMaterial.uniforms.uTime.value += 0.001;
 
             const bhScreen = new THREE.Vector3(0, 0, 0).project(camera);
 
